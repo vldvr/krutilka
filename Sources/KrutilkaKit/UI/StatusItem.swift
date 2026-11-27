@@ -21,7 +21,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         self.catcher = catcher
 
         popover.behavior = .transient
-        popover.animates = true
+        popover.animates = false
         popover.delegate = self
         popover.contentViewController = NSHostingController(rootView: MenuView(center: JobCenter.shared, close: { [weak self] in
             self?.popover.performClose(nil)
@@ -34,8 +34,20 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             popover.performClose(nil)
         } else {
             NSApp.activate(ignoringOtherApps: true)
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            let bottomEdge: NSRectEdge = button.isFlipped ? .maxY : .minY
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: bottomEdge)
             button.highlight(true)
+        }
+    }
+
+    func popoverDidShow(_ notification: Notification) {
+        guard let window = popover.contentViewController?.view.window,
+              let screen = item.button?.window?.screen ?? window.screen else { return }
+        let frame = window.frame
+        // The menu bar may anchor a tall popover partly above the visible screen.
+        let overflow = frame.maxY - screen.visibleFrame.maxY
+        if overflow > 0 {
+            window.setFrameOrigin(NSPoint(x: frame.minX, y: frame.minY - overflow))
         }
     }
 
@@ -232,11 +244,11 @@ struct HistoryRow: View {
                 Button { center.reveal(entry) } label: { Image(systemName: "magnifyingglass") }
                     .buttonStyle(.borderless).help(Text("Show in Finder"))
             } else {
-                Text(entry.date, style: .relative)
+                Text(entry.date, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
                     .font(.system(size: 10.5).monospacedDigit())
                     .foregroundStyle(Color(nsColor: Theme.textMuted))
                     .lineLimit(1)
-                    .frame(maxWidth: 70, alignment: .trailing)
+                    .fixedSize(horizontal: true, vertical: false)
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 6)

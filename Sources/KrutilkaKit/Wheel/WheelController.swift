@@ -11,7 +11,8 @@ final class WheelPanel: NSPanel {
         backgroundColor = .clear
         hasShadow = false
         level = .popUpMenu
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        // The drag starts in another app, so Stage Manager must display the wheel with that app.
+        collectionBehavior = [.canJoinAllApplications, .canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         becomesKeyOnlyIfNeeded = true
