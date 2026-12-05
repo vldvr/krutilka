@@ -72,9 +72,13 @@ enum Catalog {
             switch op.batch {
             case .each:
                 var combined = op
-                let byKind = perKind.mapValues { list in list.first { $0.id == op.id } }
+                let byKind = perKind.compactMapValues { list in list.first { $0.id == op.id } }
+                let hints = Set(byKind.values.map(\.hint))
+                if hints.count > 1 {
+                    combined.hint = tr("Depends on the file type")
+                }
                 combined.run = { ctx in
-                    guard let own = byKind[FileKind.of(ctx.input)] ?? nil else { return [] }
+                    guard let own = byKind[FileKind.of(ctx.input)] else { return [] }
                     return try await own.run(ctx)
                 }
                 return combined

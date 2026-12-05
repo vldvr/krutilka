@@ -181,14 +181,7 @@ final class WheelController: NSObject, NSWindowDelegate {
 
         let g = model.geometry
         let screen = NSScreen.screens.first { NSMouseInRect(point, $0.frame, false) } ?? NSScreen.main
-        var frame = NSRect(x: point.x - g.center.x, y: point.y - (g.size.height - g.center.y),
-                           width: g.size.width, height: g.size.height)
-        if let visible = screen?.visibleFrame {
-            // Keep the dial and chips on screen; the empty margin above the outer ring may go under the menu bar.
-            let spareTop = g.ring1Outer - g.ring0Outer
-            frame.origin.x = min(max(frame.minX, visible.minX - g.margin), visible.maxX - frame.width + g.margin)
-            frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height + g.margin + spareTop)
-        }
+        let frame = g.panelFrame(around: point, in: screen?.visibleFrame)
         panel.setFrame(frame, display: false)
         dropView.subviews.first?.frame = NSRect(origin: .zero, size: g.size)
         panel.alphaValue = 1
@@ -208,21 +201,19 @@ final class WheelController: NSObject, NSWindowDelegate {
     }
 
     func cycleKind(forward: Bool) {
-        let all = WheelKind.allCases.filter { model.available.contains($0) }
-        guard let i = all.firstIndex(of: model.kind), all.count > 1 else { return }
-        switchTo(all[(i + (forward ? 1 : all.count - 1)) % all.count])
+        if let next = model.adjacentMode(forward: forward) { switchTo(next) }
     }
 
-    func close() {
+    func close(committing: Bool = false) {
         guard model.isOpen else { return }
         dragEndWork?.cancel()
         dragEndWork = nil
-        model.isOpen = false
-        model.hit = .none
+        model.dismiss(committing: committing)
         cancelSpring()
         let work = DispatchWorkItem { [weak self] in self?.panel.orderOut(nil) }
         closeWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+        let duration = committing ? WheelModel.acceptanceDuration : 0.18
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
     }
 
     /// The button came up somewhere. If it was over the wheel, AppKit delivers the drop a moment
@@ -247,6 +238,8 @@ final class WheelController: NSObject, NSWindowDelegate {
     /// Returns whether the point is over a segment that can take the files.
     @discardableResult
     func hover(_ point: CGPoint?) -> Bool {
+        guard model.isOpen else { return false }
+        model.pointer.update(point, geometry: model.geometry)
         guard let point else { model.setHit(.none); cancelSpring(); return false }
         let chips = WheelKind.allCases.map { model.chipFrames[$0] ?? .zero }
         let hit = model.geometry.hit(point, ring0: model.rings[0].count, ring1: model.rings[1].count, chips: chips)
@@ -256,7 +249,7 @@ final class WheelController: NSObject, NSWindowDelegate {
             return false
         }
         cancelSpring()
-        return model.operation(at: hit)?.enabled == true
+        return model.actionableOperation != nil
     }
 
     /// Hovering a chip during a drag switches to that wheel after a short pause, so the
@@ -280,11 +273,11 @@ final class WheelController: NSObject, NSWindowDelegate {
     }
 
     func drop(at point: CGPoint, urls: [URL]) -> Bool {
-        hover(point)
+        let accepted = hover(point)
         DebugLog.write("drop at \(point) hit=\(model.hit) urls=\(urls.count)")
-        guard let op = model.operation(at: model.hit), op.enabled else { close(); return false }
+        guard accepted, let op = model.actionableOperation else { close(); return false }
         let files = urls.isEmpty ? model.files : urls
-        close()
+        close(committing: true)
         JobCenter.shared.start(op, files: files)
         return true
     }
@@ -302,9 +295,9 @@ final class WheelController: NSObject, NSWindowDelegate {
     }
 
     func commitHovered() {
-        guard let op = model.operation(at: model.hit), op.enabled else { return }
+        guard let op = model.actionableOperation else { return }
         let files = model.files
-        close()
+        close(committing: true)
         JobCenter.shared.start(op, files: files)
     }
 
@@ -318,6 +311,7 @@ final class WheelController: NSObject, NSWindowDelegate {
     }
 
     func select(index: Int) {
+        model.pointer.update(nil, geometry: model.geometry)
         let n0 = model.rings[0].count
         if index < n0 { model.setHit(.segment(ring: 0, index: index)) }
         else if index - n0 < model.rings[1].count { model.setHit(.segment(ring: 1, index: index - n0)) }

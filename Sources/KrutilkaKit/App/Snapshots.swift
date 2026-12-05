@@ -97,7 +97,9 @@ enum Snapshots {
             let dark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             NSGradient(colors: dark ? [NSColor(hex: 0x1C2328), NSColor(hex: 0x26323A)] : [NSColor(hex: 0xEEF2F1), NSColor(hex: 0xDCE6E3)])!
                 .draw(in: NSRect(origin: .zero, size: size), angle: -60)
-            content.draw(in: NSRect(origin: .zero, size: size))
+            let image = NSImage(size: size)
+            image.addRepresentation(content)
+            image.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .sourceOver, fraction: 1)
             NSGraphicsContext.restoreGraphicsState()
             guard let png = canvas.representation(using: .png, properties: [:]) else { exit(1) }
             try? png.write(to: out)

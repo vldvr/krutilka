@@ -207,8 +207,9 @@ check(jpgConvert.first?.id == "png", "PNG is the first image format")
 check(jpgConvert.first { $0.id == "jpeg" }?.enabled == false, "own format greyed out")
 check(Set(Catalog.operations(for: [jpg, md], wheel: .tools).map(\.id)).isEmpty, "picture + text share no tools")
 let videoURL = URL(fileURLWithPath: "/x/clip.mov")
-let mixedTools = Catalog.operations(for: [jpg, videoURL], wheel: .tools).map(\.id)
-check(mixedTools == ["compress", "strip", "rotate"], "picture + video share compress, strip, rotate")
+let mixedTools = Catalog.operations(for: [jpg, videoURL], wheel: .tools)
+check(mixedTools.map(\.id) == ["compress", "strip", "rotate"], "picture + video share compress, strip, rotate")
+check(mixedTools.first?.hint == tr("Depends on the file type"), "mixed compression doesn't show the image-only quality")
 check(Catalog.operations(for: [zip], wheel: .convert).first?.id == "unpack", "archives start with unpack")
 check(Catalog.operations(for: [root], wheel: .convert).map(\.id) == ["zip", "tgz"], "folders pack")
 check(Catalog.operations(for: [jpg], wheel: .actions).count == 10, "every file gets the actions")
@@ -226,6 +227,53 @@ check(g.hit(g.point(angle: .pi, radius: 163), ring0: 8, ring1: 2, chips: []) == 
 check(g.hit(CGPoint(x: 5, y: 5), ring0: 8, ring1: 0, chips: [CGRect(x: 0, y: 0, width: 10, height: 10)]) == .chip(.convert), "chips are hit first")
 check(g.size.height < g.size.width + g.chipsHeight, "panel is no taller than it needs")
 
+let wheelScreen = CGRect(x: -1050, y: 120, width: 1050, height: 760)
+let topLeftFrame = g.panelFrame(around: CGPoint(x: wheelScreen.minX, y: wheelScreen.maxY), in: wheelScreen)
+check(topLeftFrame.maxY - g.margin + 1.5 * g.scale <= wheelScreen.maxY,
+      "the upper arc remains visible by the menu bar when switching wheels")
+check(topLeftFrame.minX + g.margin - 1.5 * g.scale >= wheelScreen.minX,
+      "glass stays inside the left edge of an offset display")
+
+let opticalOutline = LensOutline(geometry: g, radius: g.ring0Outer + 4, upperArc: 3 * WheelGeometry.outerStep)
+let outlinePath = opticalOutline.path(in: CGRect(origin: .zero, size: g.size))
+check(outlinePath.contains(g.point(angle: 0, radius: g.ring0Outer + 4.5)),
+      "inner glass and upper options share a continuous plate")
+check(outlinePath.contains(g.point(angle: WheelGeometry.outerStep, radius: (g.ring1Inner + g.ring1Outer) / 2)),
+      "upper sector stays within the plate")
+check(!outlinePath.contains(g.point(angle: .pi, radius: g.ring0Outer + 8)),
+      "the upper arc doesn't add glass below the wheel")
+let emergingOutline = LensOutline(geometry: g, radius: g.hubRadius + 14, upperArc: WheelGeometry.outerStep)
+check(!emergingOutline.path(in: CGRect(origin: .zero, size: g.size))
+    .contains(g.point(angle: 0, radius: g.hubRadius + 30)),
+      "the upper arc cannot extend ahead of the opening plate")
+
+await MainActor.run {
+    let wheel = WheelModel()
+    wheel.rings[0] = (0..<8).map { Operation(id: "\($0)", wheel: .convert, title: "\($0)") }
+    wheel.setHit(.segment(ring: 0, index: 7))
+    check(abs(wheel.focus.angle + .pi / 4) < 0.001, "focus takes the short path to the left of twelve o'clock")
+    wheel.setHit(.segment(ring: 0, index: 0))
+    check(abs(wheel.focus.angle) < 0.001, "focus returns across twelve o'clock without a full rotation")
+    wheel.isOpen = true
+    check(wheel.actionableOperation?.id == "0", "the open wheel can commit the focused operation")
+    wheel.dismiss(committing: true)
+    check(!wheel.isOpen && wheel.didCommit && wheel.hit == .segment(ring: 0, index: 0),
+          "the confirmed sector stays present during dismissal")
+    check(wheel.actionableOperation == nil, "the receipt cannot run the retained operation again")
+
+    let unsupported = root.appendingPathComponent("sample.krutilka-fixture")
+    wheel.load(files: [png, unsupported], kind: .convert)
+    check(wheel.operations.isEmpty, "no conversion is offered for an incompatible batch")
+    check(wheel.adjacentMode(forward: true) == .actions && wheel.adjacentMode(forward: false) == .actions,
+          "Tab and Shift-Tab can leave an unavailable wheel")
+    wheel.load(files: [png, jpg], kind: .convert)
+    if let jpeg = wheel.operations.first(where: { $0.id == "jpeg" }) {
+        check(wheel.conversionInputCount(for: jpeg) == 1, "the preview excludes the file already in the target format")
+    } else {
+        check(false, "the mixed PNG/JPG selection offers JPG")
+    }
+}
+
 
 // MARK: Settings
 
@@ -236,17 +284,23 @@ check(prefs.wheel(for: [.shift, .command]) == nil, "a wheel opens only on its ex
 check(KeyCombo([.control, .option, .shift, .command]).glyphs == "⌃⌥⇧⌘", "key glyphs in Apple order")
 check(Recipe.defaults.count == 3 && Recipe.defaults[0].summary.hasPrefix("WEBP"), "default recipes")
 
+let practiceImage = root.appendingPathComponent("Practice.png")
+for (kind, id): (WheelKind, String) in [(.convert, "jpeg"), (.tools, "compress"), (.actions, "path")] {
+    let segments = Catalog.operations(for: [practiceImage], wheel: kind).prefix(13)
+    check(segments.contains { $0.id == id && $0.enabled }, "onboarding operation \(id) is visible on the \(kind.rawValue) wheel")
+}
+
 // MARK: Drag modifiers
 
 for (flags, wheel): (NSEvent.ModifierFlags, WheelKind) in [(.shift, .convert), (.option, .tools), (.control, .actions)] {
-    var modifiers = DragModifiers(initialFlags: [])
+    var modifiers = DragModifiers(firstEventTime: 1, initialFlags: [])
     modifiers.observe(flags, wheelFor: prefs.wheel(for:))
     modifiers.observe([], wheelFor: prefs.wheel(for:))
     check(modifiers.takeWheel() == wheel, "\(wheel.rawValue) tap survives until file URLs arrive")
     check(modifiers.takeWheel() == nil, "\(wheel.rawValue) tap is used once")
 }
 
-var modifiers = DragModifiers(initialFlags: .control)
+var modifiers = DragModifiers(firstEventTime: 1, initialFlags: .control)
 modifiers.observe(.control, wheelFor: prefs.wheel(for:))
 check(modifiers.takeWheel() == nil, "an already held actions key needs a fresh press")
 modifiers.observe([.control, .option], wheelFor: prefs.wheel(for:))
@@ -259,8 +313,19 @@ check(modifiers.takeWheel() == .tools, "polling the same press preserves the req
 modifiers.observe(.option, wheelFor: prefs.wheel(for:))
 check(modifiers.takeWheel() == nil, "polling a held key does not reopen its wheel")
 
-var heldConvert = DragModifiers(initialFlags: .shift, heldWheel: .convert)
+var heldConvert = DragModifiers(firstEventTime: 1, initialFlags: .shift, heldWheel: .convert)
 check(heldConvert.takeWheel() == .convert, "formats can open when their key is held at mouse down")
+
+var firstEventIsKey = DragModifiers(firstEventTime: 2, initialFlags: [])
+firstEventIsKey.observeKey(.shift, in: .shift, wheelFor: prefs.wheel(for:))
+firstEventIsKey.observeKey(.shift, in: [], wheelFor: prefs.wheel(for:))
+check(!firstEventIsKey.isFollowedByNewPress(at: 1), "late mouse-down belongs to the press already tracked")
+check(firstEventIsKey.takeWheel() == .convert, "a tap before AppKit delivers mouse-down still requests the wheel")
+check(firstEventIsKey.isFollowedByNewPress(at: 3), "a later mouse-down starts the next press when mouse-up was missed")
+
+var firstEventIsRelease = DragModifiers(firstEventTime: 2, initialFlags: .option)
+firstEventIsRelease.observeKey(.shift, in: .option, wheelFor: prefs.wheel(for:))
+check(firstEventIsRelease.takeWheel() == nil, "a release before AppKit delivers mouse-down does not request another key's wheel")
 
 // MARK: Checksums
 

@@ -10,6 +10,25 @@ enum WheelHit: Equatable {
     case chip(WheelKind)
 }
 
+/// Keeps pointer motion local to the glass reflections and file thumbnail.
+@MainActor
+final class WheelPointer: ObservableObject {
+    @Published private(set) var offset = CGSize.zero
+
+    func update(_ point: CGPoint?, geometry: WheelGeometry) {
+        var target = CGSize.zero
+        if let point {
+            let dx = point.x - geometry.center.x
+            let dy = point.y - geometry.center.y
+            let distance = max(hypot(dx, dy), geometry.ring0Outer)
+            // Quantize the decorative motion to half-points.
+            target = CGSize(width: (dx / distance * 10).rounded() / 2,
+                            height: (dy / distance * 10).rounded() / 2)
+        }
+        if offset != target { offset = target }
+    }
+}
+
 /// Geometry of the dial, in points, origin at the dial centre, y pointing down,
 /// angles measured clockwise from 12 o'clock.
 struct WheelGeometry {
@@ -21,7 +40,6 @@ struct WheelGeometry {
     var ring1Inner: CGFloat { 140 * scale }
     var ring1Outer: CGFloat { 186 * scale }
     var gap: CGFloat { 3 * scale }
-    var corner: CGFloat { 9 * scale }
     var margin: CGFloat { 22 * scale }
     var chipsHeight: CGFloat { 34 * scale }
     var chipsSpacing: CGFloat { 16 * scale }
@@ -36,6 +54,21 @@ struct WheelGeometry {
     var center: CGPoint { CGPoint(x: dialRadius + margin, y: dialRadius + margin) }
     var chipsRect: CGRect {
         CGRect(x: 0, y: center.y + ring0Outer + chipsSpacing, width: (dialRadius + margin) * 2, height: chipsHeight)
+    }
+
+    /// AppKit screen coordinates are y-up. Keep room for the outer commands even when
+    /// the first wheel opened at the pointer doesn't use them.
+    func panelFrame(around point: CGPoint, in visibleFrame: CGRect?) -> CGRect {
+        var frame = CGRect(x: point.x - center.x, y: point.y - (size.height - center.y),
+                           width: size.width, height: size.height)
+        if let visibleFrame {
+            let transparentInset = margin - 2 * scale
+            frame.origin.x = min(max(frame.minX, visibleFrame.minX - transparentInset),
+                                 visibleFrame.maxX - frame.width + transparentInset)
+            frame.origin.y = min(max(frame.minY, visibleFrame.minY),
+                                 visibleFrame.maxY - frame.height + transparentInset)
+        }
+        return frame
     }
 
     /// Ring 0 is divided evenly; ring 1 uses 45° steps grouped around 12 o'clock.
@@ -84,36 +117,54 @@ struct WheelGeometry {
 /// State of the wheel panel, observed by `WheelView`.
 @MainActor
 final class WheelModel: ObservableObject {
+    static let acceptanceDuration: TimeInterval = 0.26
+
+    let pointer = WheelPointer()
     @Published var kind: WheelKind = .convert
     @Published var files: [URL] = []
     @Published var rings: [[Operation]] = [[], []]
     @Published var hit: WheelHit = .none
     @Published var isOpen = false
+    @Published private(set) var didCommit = false
     @Published var interactive = false
-    @Published var thumbnail: NSImage?
+    @Published private(set) var thumbnails: [NSImage] = []
     @Published var available: Set<WheelKind> = []
-    /// Needle angle, kept continuous (no jump from 359° to 1°) so the spring takes the short way.
-    @Published var needleAngle: Double = 0
+    @Published private(set) var focus = WheelFocus()
     @Published var geometry = WheelGeometry(scale: 1)
 
     /// Chip rectangles in panel coordinates, reported by the view for hit-testing.
     var chipFrames: [WheelKind: CGRect] = [:]
+    private(set) var fileTypeLabel = ""
+    private(set) var opensFromEmptyMode = false
 
     private var byKind: [WheelKind: [Operation]] = [:]
 
     var operations: [Operation] { rings[0] + rings[1] }
 
     func load(files: [URL], kind: WheelKind) {
+        pointer.update(nil, geometry: geometry)
+        didCommit = false
+        focus = WheelFocus()
+        if files.count == 1, let file = files.first {
+            switch FileKind.of(file) {
+            case .folder: fileTypeLabel = tr("Folder")
+            case .other: fileTypeLabel = tr("File")
+            default: fileTypeLabel = FileKind.code(of: file)
+            }
+        } else {
+            fileTypeLabel = ""
+        }
         self.files = files
         byKind = [:]
         for k in WheelKind.allCases { byKind[k] = Catalog.operations(for: files, wheel: k) }
         available = Set(WheelKind.allCases.filter { !(byKind[$0] ?? []).isEmpty })
         show(kind)
-        thumbnail = NSWorkspace.shared.icon(forFile: files[0].path)
-        loadThumbnail(files[0])
+        thumbnails = files.prefix(3).map { NSWorkspace.shared.icon(forFile: $0.path) }
+        if let first = files.first { loadThumbnail(first) }
     }
 
     func show(_ kind: WheelKind) {
+        opensFromEmptyMode = operations.isEmpty
         self.kind = kind
         let ops = byKind[kind] ?? []
         if ops.count <= 9 {
@@ -129,16 +180,44 @@ final class WheelModel: ObservableObject {
         return rings[ring][index]
     }
 
+    var actionableOperation: Operation? {
+        guard isOpen, let operation = operation(at: hit), operation.enabled else { return nil }
+        return operation
+    }
+
+    func adjacentMode(forward: Bool) -> WheelKind? {
+        let modes = WheelKind.allCases
+        guard let current = modes.firstIndex(of: kind) else { return nil }
+        for distance in 1..<modes.count {
+            let index = (current + (forward ? distance : -distance) + modes.count) % modes.count
+            if available.contains(modes[index]) { return modes[index] }
+        }
+        return nil
+    }
+
+    func conversionInputCount(for operation: Operation) -> Int {
+        files.lazy.filter { !Catalog.isAlready($0, operation.id) }.count
+    }
+
     func setHit(_ new: WheelHit) {
         guard new != hit else { return }
         hit = new
         if case let .segment(ring, index) = new {
-            let target = geometry.angles(ring: ring, count: rings[ring].count)[index]
-            var delta = (target - needleAngle).truncatingRemainder(dividingBy: 2 * .pi)
+            let count = rings[ring].count
+            let target = geometry.angles(ring: ring, count: count)[index]
+            // Unwrap the angle so the focus spring takes the shortest path across twelve o’clock.
+            var delta = (target - focus.angle).truncatingRemainder(dividingBy: 2 * .pi)
             if delta > .pi { delta -= 2 * .pi }
             if delta < -.pi { delta += 2 * .pi }
-            needleAngle += delta
+            focus = WheelFocus(angle: focus.angle + delta, span: geometry.span(ring: ring, count: count), ring: ring)
         }
+    }
+
+    func dismiss(committing: Bool = false) {
+        didCommit = committing
+        isOpen = false
+        // Keep the focus visible as the wheel folds back toward the chosen sector.
+        if !committing { hit = .none }
     }
 
     private func loadThumbnail(_ url: URL) {
@@ -148,9 +227,15 @@ final class WheelModel: ObservableObject {
         QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { [weak self] rep, _ in
             guard let image = rep?.nsImage else { return }
             DispatchQueue.main.async {
-                guard self?.files.first == url else { return }
-                self?.thumbnail = image
+                guard let self, self.files.first == url, !self.thumbnails.isEmpty else { return }
+                self.thumbnails[0] = image
             }
         }
     }
+}
+
+struct WheelFocus: Equatable {
+    var angle: Double = 0
+    var span: Double = .pi / 4
+    var ring: Int = 0
 }

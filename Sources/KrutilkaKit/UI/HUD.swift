@@ -88,7 +88,7 @@ struct HUDRow: View {
         }
         .padding(.horizontal, 12)
         .frame(height: 58)
-        .background(DialSurface(shape: RoundedRectangle(cornerRadius: 18, style: .continuous), solid: solid))
+        .background(LensMaterial(shape: RoundedRectangle(cornerRadius: 17, style: .continuous), scale: 1, solid: solid))
         .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
@@ -132,15 +132,19 @@ struct ProgressDial: View {
     var state: JobRecord.State
     var symbol: String?
     var code: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
-            Circle().stroke(Color.primary.opacity(0.1), lineWidth: 3)
+            Circle()
+                .fill(LensColor.chamber)
+                .overlay { Circle().strokeBorder(LensColor.edge.opacity(0.3), lineWidth: 0.7) }
             Circle()
                 .trim(from: 0, to: state == .running ? max(0.03, progress) : 1)
-                .stroke(ringColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                .stroke(ringColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
                 .rotationEffect(.degrees(-90))
-                .animation(.easeOut(duration: 0.2), value: progress)
+                .padding(1)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: progress)
             center
         }
     }

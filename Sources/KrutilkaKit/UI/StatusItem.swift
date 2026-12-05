@@ -146,6 +146,10 @@ struct MenuView: View {
             HStack(alignment: .firstTextBaseline) {
                 Text("Krutilka").font(.system(size: 15, weight: .semibold))
                 Spacer()
+                Button { close(); AppDelegate.shared?.showOnboarding() } label: { Image(systemName: "questionmark.circle") }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(Text("Try the wheel"))
+                    .help(Text("Try the wheel"))
                 Button { close(); AppDelegate.shared?.showSettings() } label: { Image(systemName: "gearshape") }
                     .buttonStyle(.borderless)
                     .help(Text("Settings"))

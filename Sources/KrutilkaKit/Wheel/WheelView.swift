@@ -1,40 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// An annular sector with rounded corners. Angles: clockwise from 12 o'clock.
-/// The path is inset by `corner`; drawing it filled *and* stroked with a round join at
-/// `2 * corner` gives the full-size shape with soft corners.
-struct SectorShape: Shape {
-    var center: CGPoint
-    var inner: CGFloat
-    var outer: CGFloat
-    var mid: Double
-    var span: Double
-    var gap: CGFloat
-    var corner: CGFloat
-
-    func path(in rect: CGRect) -> Path {
-        let ri = inner + corner, ro = outer - corner
-        guard ro > ri else { return Path() }
-        // A single option would be a closed ring; leave a hairline opening at the bottom instead.
-        let half = min(span, 2 * .pi - 0.02) / 2
-        let ai = min(Double((gap / 2 + corner) / ri), half * 0.9)
-        let ao = min(Double((gap / 2 + corner) / ro), half * 0.9)
-        func pt(_ a: Double, _ r: CGFloat) -> CGPoint {
-            CGPoint(x: center.x + r * CGFloat(sin(a)), y: center.y - r * CGFloat(cos(a)))
-        }
-        let steps = max(6, Int(span * 18))
-        var p = Path()
-        let o0 = mid - half + ao, o1 = mid + half - ao
-        p.move(to: pt(o0, ro))
-        for s in 1...steps { p.addLine(to: pt(o0 + (o1 - o0) * Double(s) / Double(steps), ro)) }
-        let i0 = mid + half - ai, i1 = mid - half + ai
-        for s in 0...steps { p.addLine(to: pt(i0 + (i1 - i0) * Double(s) / Double(steps), ri)) }
-        p.closeSubpath()
-        return p
-    }
-}
-
 /// Glass on macOS 26 and later, a behind-window blur before that, a solid fill when the person
 /// asked for it or turned on Reduce Transparency.
 struct DialSurface<S: Shape>: View {
@@ -89,267 +55,518 @@ struct WheelView: View {
     @ObservedObject var prefs = Prefs.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var scheme
+    @Namespace private var modeSelection
 
     private var g: WheelGeometry { model.geometry }
     private var solid: Bool { prefs.wheelStyle == .solid || reduceTransparency }
-    private var openSpring: Animation { reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.3, dampingFraction: 0.78) }
+    private var radius: CGFloat { model.operations.isEmpty ? g.hubRadius + 5 * g.scale : g.ring0Outer + 4 * g.scale }
+    private var outline: LensOutline {
+        LensOutline(geometry: g, radius: radius, upperArc: Double(model.rings[1].count) * WheelGeometry.outerStep)
+    }
+    private var plateMotion: Animation? {
+        reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.90)
+    }
+    private var target: Operation? { model.operation(at: model.hit) }
+    private var accentInk: Color {
+        guard prefs.accent == .system else { return Theme.mark }
+        let neutral: NSColor = scheme == .dark ? .white : .black
+        let ink = NSColor.controlAccentColor.blended(withFraction: 0.60, of: neutral)
+        return Color(nsColor: ink ?? Theme.text)
+    }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             dial
-                .scaleEffect(model.isOpen || reduceMotion ? 1 : 0.82, anchor: UnitPoint(x: g.center.x / g.size.width, y: g.center.y / g.size.height))
+                .scaleEffect(model.isOpen || reduceMotion ? 1 : (model.didCommit ? 0.79 : 0.88), anchor: collapseAnchor)
                 .opacity(model.isOpen ? 1 : 0)
-            chips
-                .offset(y: model.isOpen || reduceMotion ? 0 : -8)
+                .animation(reveal, value: model.isOpen)
+            modes
+                .offset(y: model.isOpen || reduceMotion ? 0 : -7 * g.scale)
                 .opacity(model.isOpen ? 1 : 0)
+                .animation(model.isOpen && !reduceMotion ? .easeOut(duration: 0.21) : .easeOut(duration: 0.12),
+                           value: model.isOpen)
+            acceptance
         }
         .frame(width: g.size.width, height: g.size.height, alignment: .topLeading)
         .coordinateSpace(name: "wheel")
-        .animation(openSpring, value: model.isOpen)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(model.kind.title)
     }
 
-    // MARK: Dial
+    private var reveal: Animation {
+        if reduceMotion { return .easeOut(duration: 0.11) }
+        if model.isOpen { return .spring(response: 0.31, dampingFraction: 0.81) }
+        return .timingCurve(0.35, 0, 0.82, 0.35, duration: 0.16)
+    }
+
+    private var collapseAnchor: UnitPoint {
+        let point = model.didCommit ? g.point(angle: model.focus.angle, radius: g.ring0Inner) : g.center
+        return UnitPoint(x: point.x / g.size.width, y: point.y / g.size.height)
+    }
+
+    // MARK: Glass and engraving
 
     private var dial: some View {
         ZStack(alignment: .topLeading) {
-            // Ring 0 background, one piece so the glass reads as a single object.
-            // With nothing to offer, only the hub shows, so an empty ring doesn't pretend to have options.
-            let backdrop = model.operations.isEmpty ? g.hubRadius + 6 * g.scale : g.ring0Outer + 4
-            DialSurface(shape: Circle().path(in: CGRect(x: g.center.x - backdrop, y: g.center.y - backdrop,
-                                                         width: backdrop * 2, height: backdrop * 2)),
-                        solid: solid)
-                .shadow(color: .black.opacity(solid ? 0.16 : 0.1), radius: 22, y: 10)
-                .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.8), value: model.operations.isEmpty)
-
-            ForEach(Array(model.rings[1].enumerated()), id: \.element.id) { i, _ in
-                DialSurface(shape: sector(ring: 1, index: i, expandBy: g.corner), solid: solid)
-                    .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
-            }
-
-            ForEach(0..<2, id: \.self) { ring in
-                ForEach(Array(model.rings[ring].enumerated()), id: \.element.id) { i, op in
-                    segment(op, ring: ring, index: i)
+            ZStack(alignment: .topLeading) {
+                plate
+                ZStack {
+                    engraving
+                    if !model.didCommit { focus }
                 }
+                .mask { plateMask }
             }
+            .scaleEffect(model.isOpen || reduceMotion || model.didCommit ? 1 : 0.78, anchor: dialAnchor)
+            .zIndex(0)
 
-            hub
-            needle
+            ZStack(alignment: .topLeading) {
+                captions
+                    .id(model.kind)
+                    .transition(captionTransition)
+                    .zIndex(1)
+            }
+            .animation(.easeInOut(duration: 0.17), value: model.kind)
+            .mask { captionReveal }
+            .mask { plateMask }
+            .zIndex(1)
+
+            hub.zIndex(2)
         }
         .frame(width: g.size.width, height: g.size.height, alignment: .topLeading)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: model.kind)
     }
 
-    private func sector(ring: Int, index: Int, expandBy extra: CGFloat = 0) -> some Shape {
-        let count = model.rings[ring].count
-        let mid = g.angles(ring: ring, count: count)[index]
-        return SectorShape(center: g.center,
-                           inner: (ring == 0 ? g.ring0Inner : g.ring1Inner) - extra,
-                           outer: (ring == 0 ? g.ring0Outer : g.ring1Outer) + extra,
-                           mid: mid, span: g.span(ring: ring, count: count), gap: g.gap, corner: g.corner)
+    private var dialAnchor: UnitPoint {
+        UnitPoint(x: g.center.x / g.size.width, y: g.center.y / g.size.height)
     }
 
-    private func isHovered(_ ring: Int, _ index: Int) -> Bool {
-        model.hit == .segment(ring: ring, index: index)
-    }
-
-    @ViewBuilder
-    private func segment(_ op: Operation, ring: Int, index: Int) -> some View {
-        let hovered = isHovered(ring, index)
-        let count = model.rings[ring].count
-        let mid = g.angles(ring: ring, count: count)[index]
-        let shape = sector(ring: ring, index: index)
-        let active = hovered && op.enabled
-        let pop: CGFloat = hovered && !reduceMotion ? 3 * g.scale : 0
-        ZStack(alignment: .topLeading) {
-            // Fill and the round-join stroke overlap; drawing them opaque and fading the group
-            // keeps a translucent segment one even tone.
-            ZStack {
-                shape.fill(active ? Theme.accent : Color.primary)
-                shape.stroke(active ? Theme.accent : Color.primary, style: StrokeStyle(lineWidth: g.corner * 2, lineJoin: .round))
+    private var plate: some View {
+        return LensMaterial(shape: outline, scale: g.scale, solid: solid)
+            .overlay {
+                LensReflection(pointer: model.pointer, shape: outline, geometry: g)
             }
-            .compositingGroup()
-            .opacity(active ? 1 : (solid ? 0.04 : 0.07))
-            label(op, ring: ring, mid: mid, count: count, hovered: hovered)
-        }
-        .offset(x: pop * CGFloat(sin(mid)), y: -pop * CGFloat(cos(mid)))
-        .animation(reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.8), value: hovered)
-        .accessibilityElement()
-        .accessibilityLabel(op.title)
-        .accessibilityHint(op.hint)
+            .overlay {
+                LensOutline(geometry: g, radius: radius - 4.5 * g.scale, upperArc: outline.upperArc)
+                    .stroke(LensColor.engraving.opacity(0.20), lineWidth: 0.65 * g.scale)
+                    .scaleEffect(0.985, anchor: dialAnchor)
+            }
+            .shadow(color: .black.opacity(scheme == .dark ? 0.27 : 0.15), radius: 10 * g.scale, y: 7 * g.scale)
+            .animation(plateMotion, value: model.kind)
     }
 
-    @ViewBuilder
-    private func label(_ op: Operation, ring: Int, mid: Double, count: Int, hovered: Bool) -> some View {
-        let radius = ring == 0 ? (g.ring0Inner + g.ring0Outer) / 2 + 2 * g.scale : (g.ring1Inner + g.ring1Outer) / 2
-        let p = g.point(angle: mid, radius: radius)
-        let chord = 2 * radius * CGFloat(sin(min(g.span(ring: ring, count: count), .pi) / 2)) - 14 * g.scale
-        let width = max(44 * g.scale, min(chord, 86 * g.scale))
-        let color: Color = hovered && op.enabled ? .white : Color(nsColor: Theme.text)
-        let small = ring == 1
-        Group {
-            if let symbol = op.symbol {
-                VStack(spacing: 3 * g.scale) {
-                    Image(systemName: symbol)
-                        .font(.system(size: (small ? 12 : 15) * g.scale, weight: .medium))
-                        .frame(height: (small ? 13 : 17) * g.scale)
-                    if !small || count <= 4 {
-                        Text(op.title)
-                            .font(.system(size: (small ? 8.5 : 9.5) * g.scale, weight: .medium))
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.8)
+    private var plateMask: some View {
+        outline.fill(.white)
+            .animation(plateMotion, value: model.kind)
+    }
+
+    private var captionReveal: some View {
+        let fullRadius = g.dialRadius + 36 * g.scale
+        let revealRadius = model.isOpen || reduceMotion || model.didCommit ? fullRadius : g.ring0Outer * 0.72
+        return ZStack {
+            Circle()
+                .fill(RadialGradient(stops: [
+                    .init(color: .white, location: 0.82),
+                    .init(color: .clear, location: 1)
+                ], center: .center, startRadius: 0, endRadius: revealRadius))
+                .frame(width: revealRadius * 2, height: revealRadius * 2)
+                .position(g.center)
+        }
+        .animation(reduceMotion ? nil : .timingCurve(0.2, 0.72, 0.21, 1, duration: 0.22), value: model.isOpen)
+    }
+
+    private var engraving: some View {
+        Canvas { context, _ in
+            var lines = Path()
+            var ticks = Path()
+            for ring in model.rings.indices {
+                let count = model.rings[ring].count
+                let angles = g.angles(ring: ring, count: count)
+                let half = g.span(ring: ring, count: count) / 2
+                let rim = ring == 0 ? g.ring0Outer : g.ring1Outer
+                let inner = ring == 0 ? g.ring0Inner : g.ring1Inner
+                for (index, angle) in angles.enumerated() {
+                    ticks.move(to: g.point(angle: angle, radius: rim - 8 * g.scale))
+                    ticks.addLine(to: g.point(angle: angle, radius: rim - 5 * g.scale))
+                    if count > 1, ring == 0 || index < count - 1 {
+                        lines.move(to: g.point(angle: angle + half, radius: inner + 10 * g.scale))
+                        lines.addLine(to: g.point(angle: angle + half, radius: rim - 12 * g.scale))
                     }
                 }
-            } else {
-                Text(op.title)
-                    .font(.dialCode((small ? 11 : 14) * g.scale))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.55)
             }
+            if !model.rings[1].isEmpty {
+                let half = Double(model.rings[1].count) * WheelGeometry.outerStep / 2
+                let boundary = g.ring0Outer + 3 * g.scale
+                lines.move(to: g.point(angle: -half, radius: boundary))
+                for step in 1...64 {
+                    lines.addLine(to: g.point(angle: -half + Double(step) * half / 32, radius: boundary))
+                }
+            }
+            context.stroke(lines, with: .color(LensColor.engraving.opacity(0.25)),
+                           style: StrokeStyle(lineWidth: 0.75 * g.scale, lineCap: .round))
+            context.stroke(ticks, with: .color(LensColor.engraving.opacity(0.48)),
+                           style: StrokeStyle(lineWidth: 1.15 * g.scale, lineCap: .round))
         }
-        .foregroundStyle(color)
-        .opacity(op.enabled ? 1 : 0.32)
-        .frame(width: width)
-        .position(p)
+        .accessibilityHidden(true)
     }
 
-    // MARK: Needle
+    // MARK: Moving focus
 
-    private var hoveredRing: Int? {
-        if case let .segment(ring, _) = model.hit { return ring }
-        return nil
+    private var focus: some View {
+        let active = target?.enabled == true
+        let sector = focusSector(expanded: active || reduceMotion)
+        let spatial = Animation.spring(response: 0.24, dampingFraction: 0.84)
+        return illuminatedSector(sector, highlight: 0.19)
+            .opacity(active ? 1 : 0)
+            .animation(reduceMotion ? nil : spatial, value: model.focus)
+            .animation(reduceMotion ? .easeOut(duration: 0.07) : spatial, value: active)
+            .accessibilityHidden(true)
     }
 
-    /// The hub is the knob; its pointer turns to whatever is highlighted.
-    private var needle: some View {
-        let r = g.hubRadius - 9 * g.scale
-        return Capsule()
-            .fill(Theme.mark)
-            .frame(width: 3.5 * g.scale, height: 10 * g.scale)
-            .position(x: g.center.x, y: g.center.y - r)
-            .rotationEffect(.radians(model.needleAngle), anchor: UnitPoint(x: g.center.x / g.size.width, y: g.center.y / g.size.height))
-            .opacity(hoveredRing == nil ? 0 : 1)
-            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.7), value: model.needleAngle)
-            .animation(.easeOut(duration: 0.12), value: hoveredRing)
+    private var focusOuterRadius: CGFloat {
+        model.focus.ring == 1 ? g.ring1Outer - 2 * g.scale : g.ring0Outer - 2.5 * g.scale
     }
 
-    // MARK: Hub
+    private func focusSector(expanded: Bool) -> LensSector {
+        let outerRing = model.focus.ring == 1
+        let inside = outerRing ? g.ring1Inner + 2 * g.scale : g.ring0Inner + 2 * g.scale
+        let outside = focusOuterRadius
+        let fullSpan = max(0.05, model.focus.span - 0.056)
+        return LensSector(geometry: g, angle: model.focus.angle, span: expanded ? fullSpan : fullSpan * 0.29,
+                          inner: inside, outer: expanded ? outside : inside + (outside - inside) * 0.52)
+    }
 
-    private var hub: some View {
-        let d = g.hubRadius * 2
-        return ZStack {
-            Circle().fill(Color(nsColor: Theme.hub).opacity(solid ? 1 : 0.55))
-                .overlay(Circle().stroke(Color(nsColor: Theme.edge).opacity(solid ? 0.5 : 0.25), lineWidth: 0.75))
-            hubContent
-                .frame(width: d - 26 * g.scale, height: d - 24 * g.scale)
-        }
-        .frame(width: d, height: d)
-        .position(g.center)
+    private func illuminatedSector(_ sector: LensSector, highlight: Double) -> some View {
+        let light = g.point(angle: sector.angle, radius: focusOuterRadius)
+        let edgePoint = UnitPoint(x: light.x / g.size.width, y: light.y / g.size.height)
+
+        return sector
+            .fill(RadialGradient(colors: [LensColor.pigment, LensColor.pigmentDepth], center: edgePoint,
+                                 startRadius: 2 * g.scale, endRadius: 95 * g.scale))
+            .overlay { sector.fill(.black.opacity(prefs.accent == .system ? 0.55 : 0.05)) }
+            .overlay {
+                sector.fill(RadialGradient(colors: [.white.opacity(highlight), .clear],
+                                           center: edgePoint, startRadius: 0, endRadius: 42 * g.scale))
+            }
+            .overlay {
+                sector.stroke(RadialGradient(colors: [.white.opacity(0.77), .white.opacity(0.24), .clear],
+                                             center: edgePoint, startRadius: 8 * g.scale, endRadius: 98 * g.scale),
+                              lineWidth: 1.25 * g.scale)
+            }
     }
 
     @ViewBuilder
-    private var hubContent: some View {
-        if model.operations.isEmpty {
-            VStack(spacing: 2 * g.scale) {
-                Image(systemName: "circle.slash").font(.system(size: 15 * g.scale)).foregroundStyle(Color(nsColor: Theme.textMuted))
-                Text(LocalizedStringKey(model.kind == .tools ? "No tools for this file" : "Nothing to convert to"))
-                    .font(.system(size: 9 * g.scale, weight: .medium))
-                    .foregroundStyle(Color(nsColor: Theme.text))
-                    .multilineTextAlignment(.center)
-            }
-        } else if let op = model.operation(at: model.hit) {
-            VStack(spacing: 2 * g.scale) {
-                if let symbol = op.symbol {
-                    Image(systemName: symbol).font(.system(size: 17 * g.scale, weight: .medium)).foregroundStyle(Theme.mark)
-                    Text(op.title).font(.system(size: 11 * g.scale, weight: .semibold)).lineLimit(2).multilineTextAlignment(.center)
-                } else {
-                    Text(op.title).font(.dialCode(17 * g.scale, weight: .bold)).foregroundStyle(Theme.mark)
-                        .lineLimit(1).minimumScaleFactor(0.6)
-                    Text(fromTo(op)).font(.system(size: 9.5 * g.scale, weight: .medium))
-                        .foregroundStyle(Color(nsColor: Theme.textMuted)).lineLimit(1).minimumScaleFactor(0.7)
+    private var acceptance: some View {
+        if model.didCommit, let operation = target, case let .segment(ring, index) = model.hit {
+            let pin = g.point(angle: model.focus.angle, radius: captionRadius(in: ring))
+            let anchor = UnitPoint(x: pin.x / g.size.width, y: pin.y / g.size.height)
+            WheelAcceptance(anchor: anchor) {
+                ZStack(alignment: .topLeading) {
+                    illuminatedSector(focusSector(expanded: true), highlight: 0.41)
+                    caption(operation, ring: ring, index: index)
                 }
-                if prefs.showHints || !op.enabled {
-                    Text(op.enabled ? op.hint : (op.disabledReason ?? ""))
-                        .font(.system(size: 8.5 * g.scale))
-                        .foregroundStyle(Color(nsColor: Theme.textMuted))
+                .frame(width: g.size.width, height: g.size.height, alignment: .topLeading)
+            }
+            .transition(.identity)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    private var captionTransition: AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        if model.opensFromEmptyMode {
+            return .asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.10).delay(0.14)),
+                               removal: .opacity)
+        }
+        let center = UnitPoint(x: g.center.x / g.size.width, y: g.center.y / g.size.height)
+        return .asymmetric(insertion: .scale(scale: 0.92, anchor: center).combined(with: .opacity),
+                           removal: .scale(scale: 1.025, anchor: center).combined(with: .opacity))
+    }
+
+    private var captions: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(model.rings.indices, id: \.self) { ring in
+                ForEach(Array(model.rings[ring].enumerated()), id: \.element.id) { index, operation in
+                    if !model.didCommit || model.hit != .segment(ring: ring, index: index) {
+                        caption(operation, ring: ring, index: index)
+                    }
+                }
+            }
+        }
+        .frame(width: g.size.width, height: g.size.height, alignment: .topLeading)
+    }
+
+    private func caption(_ operation: Operation, ring: Int, index: Int) -> some View {
+        let count = model.rings[ring].count
+        let angle = g.angles(ring: ring, count: count)[index]
+        let compact = ring == 1
+        let distance = captionRadius(in: ring)
+        let chord = 2 * distance * CGFloat(sin(min(g.span(ring: ring, count: count), .pi) / 2)) - 13 * g.scale
+        let width = min(max(chord, 42 * g.scale), 88 * g.scale)
+        let selected = operation.enabled && model.hit == .segment(ring: ring, index: index)
+
+        return Group {
+            if let symbol = operation.symbol {
+                VStack(spacing: compact ? 2 * g.scale : 4 * g.scale) {
+                    Image(systemName: symbol)
+                        .font(.system(size: (compact ? 12 : 17) * g.scale, weight: .medium))
+                        .frame(height: (compact ? 14 : 19) * g.scale)
+                        .foregroundStyle(selected ? .white : LensColor.engraving)
+                    Text(operation.title)
+                        .font(.system(size: (compact ? 9.5 : 10.5) * g.scale, weight: .medium))
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
-                        .minimumScaleFactor(0.85)
+                        .minimumScaleFactor(0.83)
                 }
-            }
-            .foregroundStyle(Color(nsColor: Theme.text))
-        } else {
-            VStack(spacing: 3 * g.scale) {
-                ZStack(alignment: .bottomTrailing) {
-                    if let thumb = model.thumbnail {
-                        Image(nsImage: thumb).resizable().aspectRatio(contentMode: .fit)
-                            .frame(width: 44 * g.scale, height: 44 * g.scale)
-                            .clipShape(RoundedRectangle(cornerRadius: 7 * g.scale, style: .continuous))
-                    }
-                    if model.files.count > 1 {
-                        Text("\(model.files.count)")
-                            .font(.system(size: 9 * g.scale, weight: .bold).monospacedDigit())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5 * g.scale).padding(.vertical, 1.5 * g.scale)
-                            .background(Capsule().fill(Theme.accent))
-                            .offset(x: 6 * g.scale, y: 4 * g.scale)
-                    }
-                }
-                Text(subjectCode)
-                    .font(.dialCode(9 * g.scale, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: Theme.textMuted))
-                    .lineLimit(1).minimumScaleFactor(0.7)
-            }
-        }
-    }
-
-    private var subjectCode: String {
-        let codes = Set(model.files.map { FileKind.code(of: $0) }.filter { !$0.isEmpty })
-        if codes.count == 1, let c = codes.first { return c }
-        if model.files.count == 1 { return tr("Folder") }
-        return filesCount(model.files.count)
-    }
-
-    private func fromTo(_ op: Operation) -> String {
-        "\(subjectCode) → \(op.title)"
-    }
-
-    // MARK: Chips
-
-    private var chips: some View {
-        HStack(spacing: 6 * g.scale) {
-            ForEach(WheelKind.allCases) { kind in
-                chip(kind)
-            }
-        }
-        .frame(width: g.size.width, height: g.chipsHeight)
-        .position(x: g.size.width / 2, y: g.chipsRect.midY)
-    }
-
-    private func chip(_ kind: WheelKind) -> some View {
-        let active = model.kind == kind
-        let hovered = model.hit == .chip(kind)
-        let enabled = model.available.contains(kind)
-        return HStack(spacing: 4 * g.scale) {
-            Text(prefs.key(for: kind).glyphs).font(.system(size: 11 * g.scale, weight: .semibold))
-            Text(kind.title).font(.system(size: 11 * g.scale, weight: .medium))
-        }
-        .foregroundStyle(active ? Color.white : Color(nsColor: Theme.text))
-        .padding(.horizontal, 10 * g.scale)
-        .frame(height: 26 * g.scale)
-        .background {
-            if active {
-                Capsule().fill(Theme.accent)
             } else {
-                DialSurface(shape: Capsule(), solid: solid)
-                    .overlay(Capsule().stroke(Theme.mark.opacity(hovered ? 0.9 : 0), lineWidth: 1.5))
+                Text(operation.title)
+                    .font(.dialCode((compact ? 12 : 16) * g.scale, weight: .semibold))
+                    .tracking(-0.15 * g.scale)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
             }
         }
-        .opacity(enabled || active ? 1 : 0.4)
-        .background(GeometryReader { proxy in
-            Color.clear
-                .onAppear { model.chipFrames[kind] = proxy.frame(in: .named("wheel")) }
-                .onChange(of: proxy.frame(in: .named("wheel"))) { model.chipFrames[kind] = $0 }
-        })
+        .foregroundStyle(selected ? Color.white : Color(nsColor: Theme.text))
+        .shadow(color: selected ? LensColor.selectedDepth.opacity(0.82) : .clear, radius: 1.5 * g.scale)
+        .opacity(operation.enabled ? 1 : 0.43)
+        .frame(width: width)
+        .position(g.point(angle: angle, radius: distance))
+        .accessibilityElement()
+        .accessibilityLabel(operation.title)
+        .accessibilityHint(operation.enabled ? operation.hint : operation.disabledReason ?? operation.hint)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func captionRadius(in ring: Int) -> CGFloat {
+        if ring == 1 { return (g.ring1Inner + g.ring1Outer) / 2 }
+        return (g.ring0Inner + g.ring0Outer) / 2 + 1.5 * g.scale
+    }
+
+    // MARK: File and result preview
+
+    private var hub: some View {
+        let diameter = g.hubRadius * 2
+        return ZStack {
+            Circle()
+                .fill(LensColor.chamber)
+                .overlay {
+                    Circle().strokeBorder(LinearGradient(colors: [LensColor.edge.opacity(0.48), .white.opacity(0.31)],
+                                                         startPoint: .topLeading, endPoint: .bottomTrailing),
+                                          lineWidth: g.scale)
+                }
+                .overlay {
+                    Circle().strokeBorder(LensColor.engraving.opacity(0.20), lineWidth: 0.7 * g.scale)
+                        .padding(3.5 * g.scale)
+                }
+            preview
+                .frame(width: 82 * g.scale, height: 75 * g.scale)
+                .id(target?.id)
+                .transition(.opacity)
+                .zIndex(1)
+        }
+        .frame(width: diameter, height: diameter)
+        .position(g.center)
+        .animation(.easeOut(duration: reduceMotion ? 0.07 : 0.13), value: target?.id)
+    }
+
+    @ViewBuilder
+    private var preview: some View {
+        if let target {
+            let batchConversion = target.symbol == nil && model.files.count > 1 && target.enabled
+            let inputCount = batchConversion ? model.conversionInputCount(for: target) : 0
+            let unchanged = batchConversion ? model.files.count - inputCount : 0
+            VStack(spacing: 3 * g.scale) {
+                if let symbol = target.symbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 20 * g.scale, weight: .medium))
+                        .foregroundStyle(accentInk)
+                    Text(target.title)
+                        .font(.system(size: 12.5 * g.scale, weight: .semibold))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.8)
+                } else if batchConversion {
+                    Text("\(filesCount(inputCount)) →")
+                        .font(.system(size: 10.5 * g.scale, weight: .semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Text(target.title)
+                        .font(.dialCode(12.5 * g.scale, weight: .bold))
+                        .foregroundStyle(accentInk)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.65)
+                } else {
+                    let route = model.files.count > 1 ? target.title : "\(model.fileTypeLabel) → \(target.title)"
+                    Text(route)
+                        .font(.dialCode(12.5 * g.scale, weight: .bold))
+                        .foregroundStyle(accentInk)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.65)
+                }
+                if unchanged > 0 {
+                    previewDetail(trf("%d already in %@", unchanged, target.title))
+                } else if prefs.showHints || !target.enabled {
+                    previewDetail(target.enabled ? target.hint : target.disabledReason ?? "")
+                }
+            }
+        } else if model.operations.isEmpty {
+            VStack(spacing: 4 * g.scale) {
+                Image(systemName: "slash.circle")
+                    .font(.system(size: 14 * g.scale))
+                    .foregroundStyle(Color(nsColor: Theme.textMuted))
+                Text(emptyTitle)
+                    .font(.system(size: 11 * g.scale, weight: .semibold))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.8)
+                if let mode = model.adjacentMode(forward: true) {
+                    previewDetail(trf("Try %@", mode.title))
+                }
+            }
+        } else {
+            let label = model.files.count > 1 ? filesCount(model.files.count) : model.fileTypeLabel
+            LensFilePreview(pointer: model.pointer, thumbnails: model.thumbnails, label: label, scale: g.scale)
+        }
+    }
+
+    private var emptyTitle: String {
+        switch model.kind {
+        case .convert: return model.files.count > 1 ? tr("No shared formats") : tr("No formats")
+        case .tools: return model.files.count > 1 ? tr("No shared tools") : tr("No tools")
+        case .actions: return tr("No actions")
+        }
+    }
+
+    private func previewDetail(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 9.5 * g.scale))
+            .foregroundStyle(Color(nsColor: Theme.textMuted))
+            .multilineTextAlignment(.center)
+            .lineLimit(2)
+            .minimumScaleFactor(0.88)
+    }
+
+    // MARK: Mode switcher
+
+    private var modes: some View {
+        let y = model.operations.isEmpty
+            ? g.center.y + radius + 10 * g.scale + g.chipsHeight / 2
+            : g.chipsRect.midY
+        return HStack(spacing: 1 * g.scale) {
+            ForEach(WheelKind.allCases) { mode in
+                modeButton(mode)
+            }
+        }
+        .padding(3 * g.scale)
+        // Keep the text, highlight and capsule in the same rendering layer as the rail moves.
+        .background {
+            LensMaterial(shape: Capsule(), scale: g.scale, solid: true)
+                .opacity(solid ? 1 : 0.94)
+        }
+        .compositingGroup()
+        .shadow(color: .black.opacity(0.14), radius: 5 * g.scale, y: 3 * g.scale)
+        .position(x: g.center.x, y: g.chipsRect.midY)
+        .offset(y: y - g.chipsRect.midY)
+        .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88), value: model.kind)
+    }
+
+    private func modeButton(_ mode: WheelKind) -> some View {
+        let selected = model.kind == mode
+        let hovered = model.hit == .chip(mode)
+        let enabled = model.available.contains(mode)
+        return HStack(spacing: 5 * g.scale) {
+            Text(prefs.key(for: mode).glyphs)
+                .font(.system(size: 11.5 * g.scale, weight: .semibold))
+                .foregroundStyle(LensColor.engraving)
+            Text(mode.title).font(.system(size: 11 * g.scale, weight: .medium))
+        }
+        .foregroundStyle(Color(nsColor: Theme.text))
+        .padding(.horizontal, 10 * g.scale)
+        .frame(height: 27 * g.scale)
+        .background {
+            if selected {
+                Capsule().fill(LensColor.chamber)
+                    .overlay { Capsule().strokeBorder(Theme.mark.opacity(0.27), lineWidth: 0.8 * g.scale) }
+                    .matchedGeometryEffect(id: "selected wheel", in: modeSelection)
+            } else if hovered && enabled {
+                Capsule().strokeBorder(Theme.mark, lineWidth: g.scale)
+            }
+        }
+        .opacity(enabled || selected ? 1 : 0.48)
+        .background {
+            GeometryReader { proxy in
+                let frame = proxy.frame(in: .named("wheel"))
+                Color.clear
+                    .onAppear { model.chipFrames[mode] = frame }
+                    .onChange(of: frame) { model.chipFrames[mode] = $0 }
+            }
+        }
+    }
+}
+
+/// Keeps the chosen sector at the drop point while the rest of the dial falls away.
+private struct WheelAcceptance<Content: View>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var settled = false
+    @State private var visible = true
+    let anchor: UnitPoint
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .scaleEffect(settled && !reduceMotion ? 0.8 : 1, anchor: anchor)
+            .opacity(visible ? 1 : 0)
+            .onAppear {
+                let fade: TimeInterval = 0.12
+                if !reduceMotion {
+                    withAnimation(.timingCurve(0.2, 0.6, 0.3, 1, duration: 0.19)) { settled = true }
+                }
+                withAnimation(.easeIn(duration: fade).delay(WheelModel.acceptanceDuration - fade - 0.015)) {
+                    visible = false
+                }
+            }
+    }
+}
+
+private struct LensFilePreview: View {
+    @ObservedObject var pointer: WheelPointer
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let thumbnails: [NSImage]
+    let label: String
+    let scale: CGFloat
+
+    var body: some View {
+        let offset = reduceMotion ? CGSize.zero : pointer.offset
+        let spread: [CGFloat] = [0, -13, 13]
+        VStack(spacing: 6 * scale) {
+            ZStack {
+                ForEach(thumbnails.indices.reversed(), id: \.self) { index in
+                    let distance = spread[index]
+                    let depth = CGFloat(index)
+                    Image(nsImage: thumbnails[index])
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 34 * scale, height: 34 * scale)
+                        .padding(4 * scale)
+                        .background(LensColor.face, in: RoundedRectangle(cornerRadius: 8 * scale))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 8 * scale)
+                                .strokeBorder(LensColor.edge.opacity(0.26), lineWidth: 0.75 * scale)
+                        }
+                        .shadow(color: .black.opacity(0.22), radius: 3 * scale, y: 1.5 * scale)
+                        .rotationEffect(.degrees(Double(distance) * 0.66))
+                        .offset(x: (distance + offset.width * (0.62 - depth * 0.13)) * scale,
+                                y: (-depth * 2 + offset.height * (0.62 - depth * 0.13)) * scale)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(width: 72 * scale, height: 46 * scale)
+            Text(label)
+                .font(.system(size: 10.5 * scale, weight: .semibold))
+                .foregroundStyle(Color(nsColor: Theme.textMuted))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .animation(reduceMotion ? nil : .interactiveSpring(response: 0.27, dampingFraction: 0.88), value: offset)
     }
 }
